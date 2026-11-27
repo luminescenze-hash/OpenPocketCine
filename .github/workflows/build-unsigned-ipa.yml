@@ -1,0 +1,128 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  build-unsigned-ipa:
+    name: Archive and package unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    steps:
+      # 1. 检出主仓库到子目录 app，使同级依赖 ../OpenCine 可以落位
+      - name: Checkout OpenPocketCine
+        uses: actions/checkout@v4
+        with:
+          path: app
+          fetch-depth: 0
+
+      # 2. 拉取同级 iOS 依赖 OpenCine（按 opencine-pins.txt 中的 commit）
+      - name: Checkout OpenCine dependency
+        working-directory: app
+        run: sh scripts/checkout-opencine.sh
+
+      - name: Verify dependency layout
+        working-directory: app
+        run: |
+          echo "--- workspace root ---"
+          ls -1 ..
+          echo "--- sibling OpenCine ---"
+          test -d ../OpenCine
+          ls -1 ../OpenCine | head -n 50
+
+      # 3. 安装 xcodegen 并生成 Xcode 工程
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: app/ios
+        run: |
+          xcodegen --version
+          xcodegen generate
+          ls -1
+
+      # 4. 打印工具链信息，便于判断 runner 镜像是否匹配
+      - name: Show toolchain info
+        run: |
+          echo "===== xcodebuild -version ====="
+          xcodebuild -version
+          echo "===== available SDKs ====="
+          xcodebuild -showsdks
+          echo "===== swift ====="
+          swift --version
+
+      # 5. 归档为未签名 xcarchive（关闭全部代码签名）
+      - name: Archive (unsigned)
+        working-directory: app
+        run: |
+          xcodebuild archive \
+            -project ios/OpenPocketCine.xcodeproj \
+            -scheme OpenPocketCine \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/OpenPocketCine.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Verify archive output
+        working-directory: app
+        run: |
+          test -d build/OpenPocketCine.xcarchive
+          test -d build/OpenPocketCine.xcarchive/Products/Applications
+          ls -1 build/OpenPocketCine.xcarchive/Products/Applications
+
+      # 6. 组装 Payload 并压缩为 IPA
+      - name: Package unsigned IPA
+        working-directory: app
+        run: |
+          set -euo pipefail
+          APP_PATH="build/OpenPocketCine.xcarchive/Products/Applications/OpenPocketCine.app"
+          test -d "${APP_PATH}"
+
+          STAGE="build/ipa-root"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}/Payload"
+          cp -R "${APP_PATH}" "${STAGE}/Payload/"
+
+          TARGET_APP="${STAGE}/Payload/OpenPocketCine.app"
+          # 删除 Watch 子目录，避免侧载重签时因内嵌 watchOS 产物而失败
+          if [ -d "${TARGET_APP}/Watch" ]; then
+            echo "Removing Watch directory"
+            rm -rf "${TARGET_APP}/Watch"
+          fi
+          # 如仍因内嵌扩展重签失败，可另行移除 PlugIns（默认不处理）
+          # rm -rf "${TARGET_APP}/PlugIns"
+
+          echo "--- Info.plist sanity check ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${TARGET_APP}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "${TARGET_APP}/Info.plist"
+
+          cd "${STAGE}"
+          rm -f OpenPocketCine-unsigned.ipa
+          zip -qry OpenPocketCine-unsigned.ipa Payload
+          mv OpenPocketCine-unsigned.ipa ../../OpenPocketCine-unsigned.ipa
+
+          cd ../..
+          ls -lh OpenPocketCine-unsigned.ipa
+          unzip -l OpenPocketCine-unsigned.ipa | head -n 20
+
+      # 7. 上传 artifact
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenPocketCine-unsigned-ipa
+          path: app/OpenPocketCine-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
