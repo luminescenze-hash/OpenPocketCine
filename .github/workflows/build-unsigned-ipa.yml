@@ -38,7 +38,62 @@ jobs:
           test -d ../OpenCine
           ls -1 ../OpenCine | head -n 50
 
-      # 3. 安装 xcodegen 并生成 Xcode 工程
+      # 3. 侧载用未签名 IPA 不需要 watchOS 组件：生成工程前从 project.yml 剔除
+      #    OpenPocketCineWatch target、主 app 对它的 embed 依赖与 scheme 引用。
+      #    否则 xcodebuild archive -sdk iphoneos 会把 watch target 按 iphoneos 编译，
+      #    actool 因 watchOS 专属 AppIcon 在 iphoneos 平台无适用内容而直接失败。
+      - name: Strip watchOS target
+        working-directory: app
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path("ios/project.yml")
+          lines = p.read_text(encoding="utf-8").splitlines(True)
+
+
+          def drop_block(src, header):
+              out, skipping = [], False
+              for line in src:
+                  if line.rstrip("\n") == header:
+                      skipping = True
+                      continue
+                  if skipping:
+                      if line.strip() == "":
+                          continue
+                      if line.startswith("    ") or line.startswith("\t"):
+                          continue
+                      skipping = False
+                  out.append(line)
+              return out
+
+
+          lines = drop_block(lines, "  OpenPocketCineWatch:")
+
+          out, i = [], 0
+          while i < len(lines):
+              line = lines[i]
+              stripped = line.strip()
+              if stripped == "- target: OpenPocketCineWatch":
+                  i += 1
+                  while i < len(lines) and (lines[i].strip() == "" or lines[i].startswith("        ")):
+                      i += 1
+                  continue
+              if stripped == "OpenPocketCineWatch: all":
+                  i += 1
+                  continue
+              out.append(line)
+              i += 1
+
+          p.write_text("".join(out), encoding="utf-8")
+          text = p.read_text(encoding="utf-8")
+          assert "OpenPocketCineWatch" not in text, "watchOS target references remain in project.yml"
+          print("watchOS target stripped from ios/project.yml")
+          PY
+          echo "--- remaining targets ---"
+          grep -n "^  [A-Za-z]*:" ios/project.yml
+
+      # 4. 安装 xcodegen 并生成 Xcode 工程
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -49,7 +104,7 @@ jobs:
           xcodegen generate
           ls -1
 
-      # 4. 打印工具链信息，便于判断 runner 镜像是否匹配
+      # 5. 打印工具链信息，便于判断 runner 镜像是否匹配
       - name: Show toolchain info
         run: |
           echo "===== xcodebuild -version ====="
@@ -59,10 +114,11 @@ jobs:
           echo "===== swift ====="
           swift --version
 
-      # 5. 归档为未签名 xcarchive（关闭全部代码签名）
+      # 6. 归档为未签名 xcarchive（关闭全部代码签名）
       - name: Archive (unsigned)
         working-directory: app
         run: |
+          set -o pipefail
           xcodebuild archive \
             -project ios/OpenPocketCine.xcodeproj \
             -scheme OpenPocketCine \
@@ -70,11 +126,13 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -archivePath build/OpenPocketCine.xcarchive \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
-            PROVISIONING_PROFILE_SPECIFIER=""
+            PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee build-archive.log
 
       - name: Verify archive output
         working-directory: app
@@ -83,7 +141,7 @@ jobs:
           test -d build/OpenPocketCine.xcarchive/Products/Applications
           ls -1 build/OpenPocketCine.xcarchive/Products/Applications
 
-      # 6. 组装 Payload 并压缩为 IPA
+      # 7. 组装 Payload 并压缩为 IPA
       - name: Package unsigned IPA
         working-directory: app
         run: |
@@ -97,13 +155,11 @@ jobs:
           cp -R "${APP_PATH}" "${STAGE}/Payload/"
 
           TARGET_APP="${STAGE}/Payload/OpenPocketCine.app"
-          # 删除 Watch 子目录，避免侧载重签时因内嵌 watchOS 产物而失败
+          # 兜底：若仍有内嵌 Watch 产物，侧载重签会失败，直接移除
           if [ -d "${TARGET_APP}/Watch" ]; then
-            echo "Removing Watch directory"
+            echo "Removing embedded Watch directory"
             rm -rf "${TARGET_APP}/Watch"
           fi
-          # 如仍因内嵌扩展重签失败，可另行移除 PlugIns（默认不处理）
-          # rm -rf "${TARGET_APP}/PlugIns"
 
           echo "--- Info.plist sanity check ---"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${TARGET_APP}/Info.plist"
@@ -118,7 +174,7 @@ jobs:
           ls -lh OpenPocketCine-unsigned.ipa
           unzip -l OpenPocketCine-unsigned.ipa | head -n 20
 
-      # 7. 上传 artifact
+      # 8. 上传 artifact
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
@@ -126,3 +182,12 @@ jobs:
           path: app/OpenPocketCine-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload archive log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-archive-log
+          path: app/build-archive.log
+          if-no-files-found: ignore
+          retention-days: 7
